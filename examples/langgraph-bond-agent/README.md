@@ -14,16 +14,26 @@ The two runs are:
   the work against the seller's on-chain output hash, accepts, and settles to close
   the deal. The buyer nets -2.5 USDC; the seller nets +2.5 USDC.
 
-The model generates every MCP tool call and its arguments. LangGraph alternates
-model and tool nodes, exposing the tool for the next protocol stage. Its schema
-constrains the seller URL, job input and returned deal to this run's exact public
-values, so a small model cannot mistype an address. The original MCP server's
-validation is unchanged. The tool
-node validates the seller, input, deal, ordering and returned outcome before
-proceeding. A missing/incorrect call fails the run; there are no simulated model
-responses or direct payment fallbacks. The harness reads actual balances through
-MCP and local RPC, checks both parties' exact changes in USDC base units, and
-checks that each settled deal account is closed. It never retries a payment call.
+The model generates every MCP tool call and its arguments. The default
+mode is the original guided workflow: LangGraph exposes the next protocol tool
+and constrains its seller URL, job input and returned deal. Select
+`AGENT_MODE=autonomous` to expose all five Bond v2 tools plus `wallet_status` on
+every model turn, with the MCP server's original schemas and no forced tool
+choice or constant-bound arguments. In autonomous mode, the initial prompt
+describes the task and protocol, but there are no per-stage next-tool messages.
+The model must choose each call and copy the identifiers from the actual results.
+
+Both modes retain the tools-node checks for seller, input, deal, ordering and
+returned outcome. An unexpected call fails before reaching MCP. There are no
+simulated model responses or payment fallbacks. The harness reads actual
+balances through MCP and local RPC, checks both parties' exact changes in USDC
+base units, and checks that each settled deal account is closed. It never retries
+an uncertain payment call.
+
+**Validation status:** the original PR output covers guided mode only.
+Autonomous mode has offline schema-selection, prompt and configuration tests;
+a real model/fork execution of this mode remains pending. Do not use guided
+output as evidence that autonomous mode ran successfully.
 
 ## Requirements
 
@@ -99,10 +109,15 @@ cd examples/langgraph-bond-agent
 npm start -- /tmp/bond-v2-demo-REPLACE/mcp-config.json
 ```
 
+To request the unforced mode, use a fresh demo session and run the same example
+with `AGENT_MODE=autonomous`. The mode is printed in the run header and every
+model record. Capture both scenes' complete real output; it is required to
+validate this mode. An invalid AGENT_MODE is rejected before starting MCP.
+
 It prints the model's actual tool calls, full MCP results, token usage, balance
 checks and final report for both runs. Success ends with
-`ALL CHECKS PASSED (both real model runs; local fork only)`. CPU inference can take
-several minutes. The model must support tool calling; an unavailable model is an
+`ALL CHECKS PASSED (both real model runs; local fork only; mode ...)`.
+CPU inference can take several minutes. The model must support tool calling; an unavailable model is an
 error, not a scripted demonstration. `MODEL` changes the local model alias;
 `MODEL_ORIGIN` changes its HTTP loopback origin (default `http://127.0.0.1:8081`).
 

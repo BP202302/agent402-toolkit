@@ -7,7 +7,8 @@ import { END, MessagesAnnotation, START, StateGraph } from '@langchain/langgraph
 import { ChatOpenAI } from '@langchain/openai';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { checkDelta, localUrl, usdc, usd } from './local.js';
+import { checkDelta, localUrl, usdc } from './local.js';
+import { agentMode, stageInstruction, stageTools } from './model-tools.js';
 
 const configPath = process.argv[2];
 if (!configPath) throw new Error('Usage: npm start -- <mcp-config.json printed by demo.ts --serve>');
@@ -25,6 +26,7 @@ assert.equal(spec.env.X402_ALLOWED_DOMAINS, new URL(seller).host, 'Use the demo 
 assert.equal(spec.env.X402_BOND_V2_PROGRAM, 'Dpvdw53zwFbNhNp4KiTBXS1SNge467M8frtHn2Gr36Ev');
 const modelOrigin = localUrl(process.env.MODEL_ORIGIN ?? 'http://127.0.0.1:8081').origin;
 const modelName = process.env.MODEL ?? 'qwen3-1.7b';
+const mode = agentMode(process.env.AGENT_MODE);
 
 // The only override allowed by issue #26 for clients without MCP elicitation.
 // RPC, key path, allowlists, history and all spending limits stay as printed.
@@ -65,8 +67,8 @@ async function run(input: string, noDelivery: boolean): Promise<void> {
   let deal = '';
   let sellerToken = '';
   let sellerBefore = 0n;
-  // LangGraph orchestrates one real model-generated MCP call per stage. It never
-  // constructs a payment call itself or retries one after an uncertain outcome.
+  // The stage sequence is a fail-closed guard. Autonomous mode exposes the full
+  // scene tool set and original schemas; it never tells the model the next call.
   const stages = noDelivery
     ? ['wallet_status', 'bond_v2_quote', 'bond_v2_start', 'bond_v2_settle', 'bond_v2_settle', 'wallet_status']
     : ['wallet_status', 'bond_v2_quote', 'bond_v2_start', 'bond_v2_result', 'bond_v2_accept', 'bond_v2_settle', 'wallet_status'];
@@ -85,7 +87,13 @@ async function run(input: string, noDelivery: boolean): Promise<void> {
     'You are a buyer agent on a LOCAL Surfpool mainnet fork. All funds and wallets are throwaway.',
     `The only seller URL is ${seller}. The exact job input is ${JSON.stringify(input)}.`,
     'Generate the tool arguments yourself; copy the deal returned by bond_v2_start exactly.',
-    'Use only the requested tool at each stage, once. Read all tool results; never invent success.',
+    mode === 'guided'
+      ? 'Use only the requested tool at each stage, once. Read all tool results; never invent success.'
+      : 'Choose your tools and arguments yourself from the available schemas. Make one call at a time; read results and never invent success.',
+    'Begin and end each scene with wallet_status. Obtain a quote before opening the job.',
+    noDelivery
+      ? 'For this no-delivery scene, try settling after opening, then settle again after the early refusal and clock advance.'
+      : 'For this delivery scene, open, verify the result, accept the verified work and settle.',
     'bond_v2_result verifies the work against the on-chain hash; only then may you accept.',
     'A first early settle in the no-delivery scene is expected to be refused. The harness then advances the fork clock.',
     'After the final wallet_status, report the observed buyer USDC before, after open and after settle, and the net change.',
@@ -97,31 +105,22 @@ async function run(input: string, noDelivery: boolean): Promise<void> {
   const graph = new StateGraph(MessagesAnnotation)
     .addNode('agent', async (state) => {
       const next = stages[stage];
+      const instruction = next
+        ? stageInstruction(mode, next, seller, input, deal)
+        : 'All stages succeeded. Summarize the observed buyer USDC balances and net change. Do not call more tools.';
       const messages = [new SystemMessage(system), ...state.messages,
-        new HumanMessage(next
-          ? `Next stage: call ${next} exactly once. Seller ${seller}; input ${JSON.stringify(input)}; current deal ${deal || '(not opened)'}.`
-          : `All stages succeeded. Summarize observed buyer balances: before ${usd(before)}, after open ${usd(opened)}, after settle ${usd(final)} USDC; net ${usd(final - before)}. Do not call more tools.`)];
+        ...(instruction ? [new HumanMessage(instruction)] : [])];
       let answer: AIMessage;
       if (next) {
-        const tool = listed.find((item) => item.name === next);
-        assert(tool, `MCP server must expose ${next}`);
-        // Narrow public identifiers to this run. Constrained tool-call decoding
-        // prevents a small local model from mistyping a URL or base58 deal.
-        // The original MCP server still validates and executes every call.
         const bound: Record<string, string> = { url: seller, input, ...(deal ? { deal } : {}) };
-        const parameters = { ...tool.inputSchema, properties: Object.fromEntries(
-          Object.entries(tool.inputSchema.properties ?? {}).map(([key, schema]) => [key,
-            key in bound ? { ...(schema as Record<string, unknown>), const: bound[key] } : schema]),
-        ) };
-        answer = await model.bindTools([{
-          type: 'function', function: { name: tool.name, description: tool.description, parameters },
-        }], { tool_choice: { type: 'function', function: { name: next } }, parallel_tool_calls: false }).invoke(messages);
+        const binding = stageTools(listed, mode, next, bound);
+        answer = await model.bindTools(binding.tools, binding.options).invoke(messages);
         assert.equal(answer.tool_calls?.length, 1, 'The real model must return one tool call.');
       } else {
         answer = await model.invoke(messages);
         assert(!answer.tool_calls?.length, 'No calls after completion.');
       }
-      console.log('MODEL', JSON.stringify({ content: answer.content, tool_calls: answer.tool_calls, usage: answer.usage_metadata }));
+      console.log('MODEL', JSON.stringify({ mode, content: answer.content, tool_calls: answer.tool_calls, usage: answer.usage_metadata }));
       return { messages: [answer] };
     })
     .addNode('tools', async (state) => {
@@ -184,11 +183,11 @@ async function run(input: string, noDelivery: boolean): Promise<void> {
 
 try {
   console.log(`LangGraph 1.7.7 | @langchain/openai 1.8.6 | MCP SDK 1.32.2 | Node ${process.version}`);
-  console.log(`Model ${modelName} | local inference ${modelOrigin} | fork RPC ${rpc} | seller ${seller}`);
+  console.log(`Agent mode ${mode} | Model ${modelName} | local inference ${modelOrigin} | fork RPC ${rpc} | seller ${seller}`);
   await client.connect(transport);
   await run('no-deliver', true);
   await run('deliver this job', false);
-  console.log('\nALL CHECKS PASSED (both real model runs; local fork only)');
+  console.log('\nALL CHECKS PASSED (both real model runs; local fork only; mode ' + mode + ')');
 } finally {
   await client.close();
   await transport.close();
