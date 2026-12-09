@@ -8,11 +8,11 @@ throwaway wallets, deployed Bond v2 program and fork setup come from
 The two runs are:
 
 - `no-deliver`: the model quotes and opens a job, tries settling early (refused),
-  and settles after the harness advances the fork clock past `deliver_by + grace`.
+  or checks the missing delivery, and settles after the harness advances the fork clock past `deliver_by + grace`.
   The buyer locks 0.2 USDC, receives 0.7 USDC at settlement, and nets +0.5 USDC.
-- `deliver this job`: the model quotes and opens, calls `bond_v2_result` to verify
+- `DELIVER THIS JOB`: the model quotes and opens, calls `bond_v2_result` to verify
   the work against the seller's on-chain output hash, accepts, and settles to close
-  the deal. The buyer nets -2.5 USDC; the seller nets +2.5 USDC.
+  the deal. The buyer nets -2.5 USDC; the seller nets +2.5 USDC. The second job uses an uppercase literal input to avoid confusing input with output; it still requires the original MCP verification against the on-chain hash and seller signature.
 
 The model generates every MCP tool call and its arguments. The default
 mode is the original guided workflow: LangGraph exposes the next protocol tool
@@ -21,19 +21,21 @@ and constrains its seller URL, job input and returned deal. Select
 every model turn, with the MCP server's original schemas and no forced tool
 choice or constant-bound arguments. In autonomous mode, the initial prompt
 describes the task and protocol, but there are no per-stage next-tool messages.
-The model must choose each call and copy the identifiers from the actual results.
+The model must choose each call and copy the identifiers from the actual results. The harness supplies the observed starting balance and the verified before/open/after balances with completed settlement. The autonomous agent may read its wallet, but need not make redundant initial or final wallet calls.
 
 Both modes retain the tools-node checks for seller, input, deal, ordering and
-returned outcome. An unexpected call fails before reaching MCP. There are no
+returned outcome. Autonomous mode permits an explicit missing-delivery probe instead of the early refused settlement and up to three optional balance observations. The fork clock advance is a real harness observation, not a forced next-tool instruction. Invalid tool proposals are rejected before reaching MCP, with at most three guard rejections per autonomous scene. The model must correct its own proposed arguments; the harness never substitutes them or retries an executed payment. The model reports the measured balances in JSON; incorrect reports are rejected and at most two reporting-only retries are allowed. There are no
 simulated model responses or payment fallbacks. The harness reads actual
 balances through MCP and local RPC, checks both parties' exact changes in USDC
 base units, and checks that each settled deal account is closed. It never retries
 an uncertain payment call.
 
-**Validation status:** the original PR output covers guided mode only.
-Autonomous mode has offline schema-selection, prompt and configuration tests;
-a real model/fork execution of this mode remains pending. Do not use guided
-output as evidence that autonomous mode ran successfully.
+**Validation status:** 13/13 offline checks and TypeScript typecheck passed.
+Both autonomous real-model scenes completed on the same local Surfpool fork
+with Qwen3-1.7B-Q8_0. In the non-delivery scene the buyer went from 5.0 to
+4.8 to 5.5 USDC (net +0.5); in the delivered scene the buyer went from 5.5
+to 5.3 to 3.0 USDC (net -2.5). Both deal accounts closed. Full actual
+autonomous output is in PR #29. Earlier guided output is historical only.
 
 ## Requirements
 

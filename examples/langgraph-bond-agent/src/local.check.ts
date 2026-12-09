@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkDelta, localUrl, usdc, usd } from './local.js';
-import { agentMode, stageInstruction, stageTools } from './model-tools.js';
+import { agentMode, checkMissingDelivery, sceneCall, sceneStages, settlementObservation, stageInstruction, stageTools, validateArguments, validateSettlementReport } from './model-tools.js';
 
 test('only loopback HTTP origins can reach the fork or seller', () => {
   for (const value of ['http://127.0.0.1:8899', 'http://localhost:8791', 'http://[::1]:8899']) {
@@ -72,4 +72,77 @@ test('autonomous mode has no per-stage next-tool instruction', () => {
 test('an incomplete MCP tool set fails before model inference', () => {
   assert.throws(() => stageTools(listedTools.filter((tool) => tool.name !== 'bond_v2_accept'),
     'autonomous', 'wallet_status', bound), /MCP server must expose bond_v2_accept/);
+});
+
+
+test('autonomous seller-default scene permits an explicit missing-work probe before settlement', () => {
+  assert.equal(sceneCall('autonomous', true, true, 'bond_v2_settle', 'bond_v2_result', 0), 'missing-delivery-probe');
+  assert.equal(sceneCall('autonomous', true, true, 'bond_v2_settle', 'bond_v2_settle', 0), 'required');
+  checkMissingDelivery({ result: 'not_delivered', httpStatus: 503, deal: 'opened-deal' }, 'opened-deal');
+  for (const bad of [{ result: 'verified', httpStatus: 503, deal: 'opened-deal' },
+    { result: 'not_delivered', httpStatus: 401, deal: 'opened-deal' },
+    { result: 'not_delivered', httpStatus: 503, deal: 'other-deal' }]) {
+    assert.throws(() => checkMissingDelivery(bad, 'opened-deal'));
+  }
+});
+
+test('bounded balance probes do not bypass payment guards', () => {
+  assert.equal(sceneCall('autonomous', true, true, 'bond_v2_settle', 'wallet_status', 0), 'balance-probe');
+  for (const call of ['bond_v2_accept', 'bond_v2_start', 'send_payment']) {
+    assert.throws(() => sceneCall('autonomous', true, true, 'bond_v2_settle', call, 0), /Unexpected tool/);
+  }
+  assert.throws(() => sceneCall('autonomous', true, false, 'bond_v2_settle', 'bond_v2_result', 0));
+  assert.throws(() => sceneCall('autonomous', true, true, 'bond_v2_settle', 'wallet_status', 3));
+  assert.throws(() => sceneCall('guided', true, true, 'bond_v2_settle', 'bond_v2_result', 0));
+  assert.throws(() => sceneCall('autonomous', false, false, 'bond_v2_accept', 'bond_v2_result', 0));
+});
+
+
+test('autonomous scenes can quote first and finish without redundant wallet calls', () => {
+  for (const noDelivery of [true, false]) {
+    const autonomous = sceneStages('autonomous', noDelivery);
+    assert.equal(autonomous.at(-1), 'bond_v2_settle');
+    assert.equal(autonomous[0], 'bond_v2_quote');
+    assert.deepEqual(sceneStages('guided', noDelivery), ['wallet_status', ...autonomous, 'wallet_status']);
+    assert.equal(sceneCall('autonomous', noDelivery, true, 'bond_v2_quote', 'wallet_status', 0), 'balance-probe');
+    assert.equal(sceneCall('autonomous', noDelivery, true, 'bond_v2_quote', 'bond_v2_quote', 0), 'required');
+    assert.throws(() => sceneCall('autonomous', noDelivery, false, undefined, 'wallet_status', 0));
+  }
+});
+
+test('settlement observations contain actual measured before/open/after balances and signed net', () => {
+  assert.deepEqual(settlementObservation(5_000_000n, 4_800_000n, 5_500_000n), {
+    source: 'harness-verified wallet_status reads on the local fork',
+    buyerBeforeUSDC: '5.000000', buyerAfterOpenUSDC: '4.800000',
+    buyerAfterSettleUSDC: '5.500000', buyerNetUSDC: '0.500000',
+  });
+  const delivered = settlementObservation(5_500_000n, 5_300_000n, 3_000_000n);
+  assert.equal(delivered.buyerNetUSDC, '-2.500000');
+  assert.equal(delivered.buyerAfterSettleUSDC, '3.000000');
+});
+
+
+test('invalid model proposals fail before MCP and are never repaired by substituting arguments', () => {
+  const seller = 'http://127.0.0.1:18791';
+  validateArguments('bond_v2_quote', { url: seller }, seller, 'no-deliver', '');
+  validateArguments('bond_v2_start', { url: seller, input: 'no-deliver' }, seller, 'no-deliver', '');
+  validateArguments('bond_v2_settle', { deal: 'real-deal' }, seller, 'no-deliver', 'real-deal');
+  for (const args of [{ url: 'http://127.0.0.0.1:18791' }, { url: 'https://example.com' }, {}, { url: seller, extra: true }]) {
+    assert.throws(() => validateArguments('bond_v2_quote', args, seller, 'no-deliver', ''));
+  }
+  assert.throws(() => validateArguments('bond_v2_settle', { deal: 'wrong-deal' }, seller, 'no-deliver', 'real-deal'));
+  assert.throws(() => validateArguments('bond_v2_accept', { url: seller, deal: '' }, seller, 'no-deliver', ''));
+  assert.throws(() => validateArguments('bond_v2_start', { url: seller, input: 'wrong-job' }, seller, 'no-deliver', ''));
+});
+
+test('the model report must copy exact balances and net, not confuse refund with profit', () => {
+  const measured = settlementObservation(5_000_000n, 4_800_000n, 5_500_000n);
+  const { source, ...amounts } = measured;
+  const report = { ...amounts, outcome: 'deposit_and_seller_bond_returned' };
+  validateSettlementReport(JSON.stringify(report), measured, true);
+  assert.throws(() => validateSettlementReport(JSON.stringify({ ...report, buyerNetUSDC: '0.700000' }), measured, true));
+  const delivered = settlementObservation(5_500_000n, 5_300_000n, 3_000_000n);
+  const { source: _, ...paid } = delivered;
+  validateSettlementReport(JSON.stringify({ ...paid, outcome: 'verified_delivery_accepted_and_closed' }), delivered, false);
+  assert.throws(() => validateSettlementReport(JSON.stringify({ ...paid, buyerNetUSDC: '2.500000', outcome: 'verified_delivery_accepted_and_closed' }), delivered, false));
 });
